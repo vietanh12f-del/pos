@@ -1597,7 +1597,12 @@ class OrderViewModel: ObservableObject {
         self.todayStats = todayStatsList.first
     }
     
-    func exportFinancialReport(range: ReportDateRange, allProductionTx: [ProductionTransaction] = [], options: FinancialReportExportOptions = FinancialReportExportOptions()) -> URL? {
+    func exportFinancialReport(
+        range: ReportDateRange,
+        allProductionTx: [ProductionTransaction] = [],
+        options: FinancialReportExportOptions = FinancialReportExportOptions(),
+        format: FinancialReportExportFormat = .image
+    ) -> URL? {
         let service = FinancialReportService.shared
         let stats = service.generateReport(
             orders: pastOrders,
@@ -1606,7 +1611,15 @@ class OrderViewModel: ObservableObject {
             range: range
         )
         let ws = wholesaleStats(for: range, allTransactions: allProductionTx)
-        return service.exportToImage(stats: stats, wholesale: ws, orders: pastOrders, allOrdersForDebt: pastOrders, allProductionTxs: allProductionTx, products: products, options: options)
+        switch format {
+        case .image:
+            return service.exportToImage(stats: stats, wholesale: ws, orders: pastOrders, allOrdersForDebt: pastOrders, allProductionTxs: allProductionTx, products: products, options: options)
+        case .excel:
+            return service.exportToExcel(
+                range: range, stats: stats, wholesale: ws, orders: pastOrders,
+                allProductionTxs: allProductionTx, products: products, options: options
+            )
+        }
     }
     
     // MARK: - Operating Expenses
@@ -2881,7 +2894,7 @@ class OrderViewModel: ObservableObject {
 
     func updateProductionTransaction(original: ProductionTransaction, updated: ProductionTransaction) async -> Bool {
         do {
-            var updatedTx = updated
+            let updatedTx = updated
             try await database.updateProductionTransaction(updatedTx)
             if updatedTx.mode.lowercased().contains("thành phẩm") {
                 await adjustProductsForEditedTransaction(original: original, updated: updatedTx)
@@ -2891,34 +2904,9 @@ class OrderViewModel: ObservableObject {
                 await loadMaterials()
             }
             await loadProductionHistory(mode: updatedTx.mode)
-            
-            let editorId = AuthManager.shared.currentUserProfile?.id
-            let editorName = AuthManager.shared.currentUserProfile?.fullName
-            let details = buildProductionEditDetails(original: original, updated: updatedTx)
-            let edit = ProductionEdit(
-                id: UUID(),
-                transactionId: original.id,
-                createdAt: Date(),
-                oldTotal: original.totalCost,
-                newTotal: updatedTx.totalCost,
-                editorId: editorId,
-                editorName: editorName,
-                note: nil,
-                details: details
-            )
+
             Task {
-                do {
-                    try await database.saveProductionEdit(edit)
-                    await MainActor.run {
-                        self.editedProductionTxIds.insert(original.id)
-                    }
-                } catch {
-                    print("❌ Error saving production edit history: \(error)")
-                    if let ns = error as NSError?, ns.domain == "StoreMissing" {
-                        self.errorMessage = "Không thể lưu lịch sử chỉnh sửa vì chưa chọn cửa hàng."
-                        self.showErrorAlert = true
-                    }
-                }
+                await recordProductionEdit(original: original, updated: updatedTx)
             }
             return true
         } catch {
@@ -2927,6 +2915,36 @@ class OrderViewModel: ObservableObject {
         }
     }
     
+    func updateProductionDebt(original: ProductionTransaction, updated: ProductionTransaction) async throws {
+        try await database.updateProductionDebt(original: original, updated: updated)
+        await recordProductionEdit(original: original, updated: updated)
+    }
+
+    private func recordProductionEdit(original: ProductionTransaction, updated: ProductionTransaction) async {
+        let editor = AuthManager.shared.currentUserProfile
+        let edit = ProductionEdit(
+            id: UUID(),
+            transactionId: original.id,
+            createdAt: Date(),
+            oldTotal: original.totalCost,
+            newTotal: updated.totalCost,
+            editorId: editor?.id,
+            editorName: editor?.fullName,
+            note: nil,
+            details: buildProductionEditDetails(original: original, updated: updated)
+        )
+        do {
+            try await database.saveProductionEdit(edit)
+            editedProductionTxIds.insert(original.id)
+        } catch {
+            print("❌ Error saving production edit history: \(error)")
+            if (error as NSError).domain == "StoreMissing" {
+                errorMessage = "Không thể lưu lịch sử chỉnh sửa vì chưa chọn cửa hàng."
+                showErrorAlert = true
+            }
+        }
+    }
+
     func adjustMaterialsForEditedTransaction(original: ProductionTransaction, updated: ProductionTransaction) async {
         let modeLower = updated.mode.lowercased()
         let isImport = modeLower.contains("nhập")
@@ -3125,9 +3143,9 @@ class OrderViewModel: ObservableObject {
         }
         
         // Check debt amount changes
-        if original.debtAmount != updated.debtAmount {
-            let oldStr = formatCurrency(original.debtAmount ?? 0)
-            let newStr = formatCurrency(updated.debtAmount ?? 0)
+        if original.effectiveDebt != updated.effectiveDebt {
+            let oldStr = formatCurrency(original.effectiveDebt)
+            let newStr = formatCurrency(updated.effectiveDebt)
             lines.append("Sửa số nợ: \(oldStr)→\(newStr)")
         }
         

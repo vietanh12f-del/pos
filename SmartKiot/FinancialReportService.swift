@@ -67,6 +67,11 @@ struct FinancialReportExportOptions {
     var includeDetailedInventory = false
 }
 
+enum FinancialReportExportFormat {
+    case image
+    case excel
+}
+
 // MARK: - Financial Report Service
 
 class FinancialReportService {
@@ -139,6 +144,162 @@ class FinancialReportService {
         
         // Convert to sorted array
         return statsByDate.values.sorted { $0.date > $1.date }
+    }
+
+    func exportToExcel(
+        range: ReportDateRange,
+        stats: [DailyFinancialStats],
+        wholesale: OrderViewModel.WholesaleStats,
+        orders: [Bill],
+        allProductionTxs: [ProductionTransaction],
+        products: [Product],
+        options: FinancialReportExportOptions
+    ) -> URL? {
+        typealias Cell = FinancialReportWorkbook.Cell
+        typealias Sheet = FinancialReportWorkbook.Sheet
+
+        let (start, end) = getDateRange(range)
+        let now = Date()
+        let retailOrders = orders.filter { !$0.isDeleted && $0.createdAt >= start && $0.createdAt <= end }
+        let productionEnabled = StoreManager.shared.currentStoreProductionEnabled()
+        let summary = calculateSummaryData(
+            stats: stats, wholesale: wholesale, orders: retailOrders, allOrdersForDebt: orders,
+            allProductionTxs: allProductionTxs, products: products, productionEnabled: productionEnabled
+        )
+        let store = StoreManager.shared.currentStore
+        let user = AuthManager.shared.currentUserProfile
+        var summaryRows: [[Cell]] = [
+            [.text("Cửa hàng"), .text(store?.name ?? "SmartKiot")],
+            [.text("Địa chỉ"), .text(store?.address ?? "Chưa cập nhật")],
+            [.text("Người lập"), .text(user?.fullName ?? "Nhân viên")],
+            [.text("Thời gian xuất"), .dateTime(now)],
+            [.text("Từ ngày"), .date(start)],
+            [.text("Đến ngày"), .date(end)],
+            [.text("Doanh thu bán lẻ (đ)"), .amount(summary.retailRevenue)],
+            [.text("Thực thu bán lẻ (đ)"), .amount(summary.retailActualReceived)],
+            [.text("Công nợ từ trước đến nay (đ)"), .amount(summary.retailDebtAllTime)],
+            [.text("Chi phí bán lẻ (đ)"), .amount(summary.retailCosts)],
+            [.text("Lợi nhuận bán lẻ (đ)"), .amount(summary.retailProfit)]
+        ]
+        if productionEnabled {
+            summaryRows += [
+                [.text("Doanh thu bán sỉ (đ)"), .amount(summary.wholesaleRevenue)],
+                [.text("Chi phí sản xuất (đ)"), .amount(summary.wholesaleCosts)],
+                [.text("Lợi nhuận bán sỉ (đ)"), .amount(summary.wholesaleProfit)]
+            ]
+        }
+        summaryRows += [
+            [.text("Tổng doanh thu (đ)"), .amount(summary.totalRevenue)],
+            [.text("Tổng chi phí (đ)"), .amount(summary.totalCosts)],
+            [.text("Lợi nhuận ròng (đ)"), .amount(summary.totalProfit)],
+            [.text("Số đơn hàng"), .integer(summary.orderCount)],
+            [.text("Số khách hàng"), .integer(summary.customerCount)],
+            [.text("Giá trị tồn kho (đ)"), .amount(summary.inventoryValue)]
+        ]
+        var sheets = [Sheet(name: "Kết quả đối soát", headers: ["Chỉ tiêu", "Giá trị"], widths: [36, 54], rows: summaryRows)]
+
+        if options.includeDebtDetails {
+            let bills = orders.filter { !$0.isDeleted && $0.effectiveDebt > 0 }
+            let transactions = allProductionTxs.filter { !$0.isDeleted && $0.effectiveDebt > 0 && $0.mode.contains("Xuất") }
+            let rows: [[Cell]] = Self.customerDebts(bills: bills, productionTxs: transactions).map { customer in
+                [.text(customer.displayName), .text(customer.phone), .integer(customer.orderCount),
+                 .amount(customer.totalAmount), .amount(customer.totalPaid), .amount(customer.totalDebt)]
+            }
+            sheets.append(Sheet(
+                name: "Công nợ từ trước đến nay",
+                headers: ["Khách hàng", "Điện thoại", "Số đơn", "Tổng tiền (đ)", "Đã trả (đ)", "Còn nợ (đ)"],
+                widths: [32, 18, 10, 19, 19, 19], rows: rows
+            ))
+        }
+
+        if options.includeTopProducts {
+            let rows: [[Cell]] = getTopSellingProducts(orders: retailOrders, limit: 5).map { product in
+                [.text(product.name), .integer(product.quantity), .amount(product.revenue)]
+            }
+            sheets.append(Sheet(
+                name: "Sản phẩm bán chạy", headers: ["Sản phẩm", "Số lượng", "Doanh thu (đ)"],
+                widths: [42, 12, 21], rows: rows
+            ))
+        }
+
+        if productionEnabled && options.includeWholesale {
+            sheets.append(Sheet(name: "Bán sỉ và sản xuất", headers: ["Chỉ tiêu", "Số tiền (đ)"], widths: [36, 21], rows: [
+                [.text("Tổng doanh thu bán sỉ"), .amount(wholesale.revenue)],
+                [.text("Đã thu tiền"), .amount(wholesale.paid)],
+                [.text("Còn công nợ"), .amount(wholesale.debt)],
+                [.text("Chi phí nguyên liệu"), .amount(wholesale.materialExportCost)],
+                [.text("Lợi nhuận bán sỉ"), .amount(wholesale.revenue - wholesale.materialExportCost)]
+            ]))
+        }
+
+        if options.includeInventorySummary || options.includeDetailedInventory {
+            let inventory = getInventoryStats(products: products)
+            if options.includeInventorySummary {
+                let totalValue = inventory.reduce(0) { $0 + $1.totalValue }
+                let averageValue = inventory.isEmpty ? 0 : totalValue / Double(inventory.count)
+                sheets.append(Sheet(name: "Tóm tắt tồn kho", headers: ["Chỉ tiêu", "Giá trị"], widths: [40, 21], rows: [
+                    [.text("Tổng số mặt hàng tồn kho"), .integer(inventory.count)],
+                    [.text("Tổng giá trị tồn kho (đ)"), .amount(totalValue)],
+                    [.text("Giá trị trung bình mỗi mặt hàng (đ)"), .amount(averageValue)]
+                ]))
+            }
+            if options.includeDetailedInventory {
+                let rows: [[Cell]] = inventory.map { item in
+                    [.text(item.name), .integer(item.stockQuantity), .amount(item.costPrice),
+                     .amount(item.totalValue), .text(item.category)]
+                }
+                sheets.append(Sheet(
+                    name: "Chi tiết tồn kho", headers: ["Sản phẩm", "Tồn kho", "Giá vốn (đ)", "Tổng giá trị (đ)", "Danh mục"],
+                    widths: [42, 12, 18, 20, 28], rows: rows
+                ))
+            }
+        }
+
+        if options.includeOrderDetails {
+            var orderRows: [[Cell]] = []
+            var feeRows: [[Cell]] = []
+            for order in retailOrders.sorted(by: { $0.createdAt > $1.createdAt }) {
+                let code = order.sequenceNumber.flatMap { $0.isEmpty ? nil : $0 } ?? order.id.uuidString
+                let customer = order.customerName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let received = order.paidAmount ?? (order.isPaid ? order.total : 0)
+                let names = order.items.map(\.name).joined(separator: ", ")
+                let quantity = order.items.reduce(0) { $0 + $1.quantity }
+                let unitPrice: Cell = order.items.count == 1 ? .amount(order.items[0].price) : .blank
+                orderRows.append([
+                    .dateTime(order.createdAt), .text(customer.isEmpty ? "Khách vãng lai" : customer), .text(code),
+                    .amount(order.total), .amount(received), .amount(order.effectiveDebt),
+                    .text(order.creatorName ?? ""), .text(names), .integer(quantity), unitPrice, .text(order.note ?? "")
+                ])
+                for fee in order.fees {
+                    let label = fee.bearer == "shop" ? "Shop chịu" : fee.funding == "customer" ? "Khách trả trực tiếp" : "Thu hộ"
+                    feeRows.append([.text(code), .text(fee.name), .text(label), .amount(fee.amount)])
+                }
+            }
+            sheets.append(Sheet(
+                name: "Chi tiết đơn hàng",
+                headers: [
+                    "Ngày giờ đặt đơn", "Tên khách hàng", "Mã đơn", "Tổng tiền (đ)", "Đã thu (đ)", "Còn nợ (đ)",
+                    "NV bán", "Sản phẩm", "Số lượng", "Giá bán (đ)", "Ghi chú"
+                ],
+                widths: [22, 32, 39, 19, 19, 19, 24, 48, 12, 16, 40], rows: orderRows
+            ))
+            if !feeRows.isEmpty {
+                sheets.append(Sheet(
+                    name: "Phí đơn hàng", headers: ["Mã đơn", "Tên phí", "Loại phí", "Số tiền (đ)"],
+                    widths: [39, 32, 24, 19], rows: feeRows
+                ))
+            }
+        }
+
+        let fileName = "BaoCaoTaiChinh_\(Int(now.timeIntervalSince1970 * 1_000)).xlsx"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        do {
+            try FinancialReportWorkbook(sheets: sheets).write(to: url)
+            return url
+        } catch {
+            print("❌ Excel export error: \(error)")
+            return nil
+        }
     }
     
     // Generate Comprehensive Image Report - Enhanced Version
@@ -1278,8 +1439,40 @@ class FinancialReportService {
             return (normalizedStart, normalizedEnd)
         }
     }
-}
-    
+
+    private struct CustomerDebt {
+        let displayName: String
+        let phone: String
+        var orderCount = 0
+        var totalAmount = 0.0
+        var totalPaid = 0.0
+        var totalDebt = 0.0
+    }
+
+    private static func customerDebts(bills: [Bill], productionTxs: [ProductionTransaction]) -> [CustomerDebt] {
+        var customers: [String: CustomerDebt] = [:]
+        func add(name: String?, phone: String?, total: Double, paid: Double, debt: Double) {
+            let displayName = name.flatMap { $0.isEmpty ? nil : $0 } ?? "Khách vãng lai"
+            let phone = phone ?? ""
+            let key = "\(displayName)|*|\(phone)"
+            var customer = customers[key] ?? CustomerDebt(displayName: displayName, phone: phone)
+            customer.orderCount += 1
+            customer.totalAmount += total
+            customer.totalPaid += paid
+            customer.totalDebt += debt
+            customers[key] = customer
+        }
+        for bill in bills {
+            add(name: bill.customerName, phone: bill.customerPhone, total: bill.total,
+                paid: bill.paidAmount ?? 0, debt: bill.effectiveDebt)
+        }
+        for tx in productionTxs {
+            add(name: tx.buyerName, phone: tx.buyerPhone, total: tx.grandTotal ?? 0,
+                paid: tx.paidAmount ?? 0, debt: tx.effectiveDebt)
+        }
+        return customers.values.sorted { $0.totalDebt > $1.totalDebt }
+    }
+
     private func drawDebtDetailsTable(bills: [Bill], productionTxs: [ProductionTransaction], context: CGContext, startY: inout CGFloat, margin: CGFloat, contentWidth: CGFloat) {
         guard !bills.isEmpty || !productionTxs.isEmpty else {
             let noDataText = "Không có công nợ"
@@ -1292,58 +1485,8 @@ class FinancialReportService {
             return
         }
         
-        typealias CustomerAggregate = (orderCount: Int, totalAmount: Double, totalPaid: Double, totalDebt: Double, phone: String, displayName: String)
-        var customerDebts: [String: CustomerAggregate] = [:]
-        
-        func custKey(_ name: String?, _ phone: String?) -> String {
-            let n = (name?.isEmpty == false) ? name! : "Khách vãng lai"
-            let p = phone ?? ""
-            return "\(n)|*|\(p)"
-        }
-        func displayName(_ name: String?) -> String {
-            (name?.isEmpty == false) ? name! : "Khách vãng lai"
-        }
-        func ensure(key: String, dispName: String, phone: String) {
-            if customerDebts[key] == nil {
-                customerDebts[key] = (0, 0, 0, 0, phone, dispName)
-            }
-            // Ưu tiên phone không rỗng
-            if customerDebts[key]!.phone.isEmpty && !phone.isEmpty {
-                customerDebts[key]!.phone = phone
-            }
-        }
-        
-        // Cộng đơn bán lẻ (Bill)
-        for bill in bills {
-            let name = displayName(bill.customerName)
-            let phone = bill.customerPhone ?? ""
-            let key = custKey(bill.customerName, bill.customerPhone)
-            ensure(key: key, dispName: name, phone: phone)
-            var aggr = customerDebts[key]!
-            aggr.orderCount += 1
-            aggr.totalAmount += bill.total
-            aggr.totalPaid += (bill.paidAmount ?? 0)
-            aggr.totalDebt += bill.effectiveDebt
-            customerDebts[key] = aggr
-        }
-        
-        // Cộng đơn bán sỉ / Xuất thành phẩm (ProductionTransaction)
-        for tx in productionTxs {
-            let name = displayName(tx.buyerName)
-            let phone = tx.buyerPhone ?? ""
-            let key = custKey(tx.buyerName, tx.buyerPhone)
-            ensure(key: key, dispName: name, phone: phone)
-            var aggr = customerDebts[key]!
-            aggr.orderCount += 1
-            aggr.totalAmount += (tx.grandTotal ?? 0)
-            aggr.totalPaid += (tx.paidAmount ?? 0)
-            aggr.totalDebt += tx.effectiveDebt
-            customerDebts[key] = aggr
-        }
-        
-        // Sort customers by total debt (descending)
-        let sortedCustomers = customerDebts.sorted { $0.value.totalDebt > $1.value.totalDebt }
-        
+        let sortedCustomers = Self.customerDebts(bills: bills, productionTxs: productionTxs)
+
         let rowHeight: CGFloat = 20
         let columnWidths: [CGFloat] = [
             contentWidth * 0.05, // STT
@@ -1385,7 +1528,7 @@ class FinancialReportService {
         var grandTotalDebt = 0.0
         
         // Draw customer debt rows
-        for (index, (_, customerData)) in sortedCustomers.enumerated() {
+        for (index, customerData) in sortedCustomers.enumerated() {
             // Alternate row colors
             if index % 2 == 1 {
                 context.setFillColor(UIColor.systemGray6.cgColor)
@@ -1464,3 +1607,5 @@ class FinancialReportService {
         
         startY += rowHeight
     }
+
+}

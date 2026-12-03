@@ -1025,22 +1025,28 @@ struct PartyDetailView: View {
         }
     }
     
-    private func saveDebtEdits() async {
+    private func saveDebtEdits() async -> String? {
         let viewModel = orderViewModel
-        
-        // Save production transaction debts
+        let db = SupabaseDatabaseService()
+        var savedTransactions: [UUID: ProductionTransaction] = [:]
+        var savedRetailOrders: [UUID: Bill] = [:]
+        var failedCount = 0
+
         for tx in allPartyTxs {
             guard let edits = editedTransactions[tx.id] else { continue }
             let debtChanged = tx.effectiveDebt != edits.debtAmount
             let payDateChanged = tx.expectedPayDate != edits.expectedPayDate
             guard debtChanged || payDateChanged else { continue }
-            var updatedTx = tx
-            updatedTx.debtAmount = edits.debtAmount
-            updatedTx.expectedPayDate = edits.expectedPayDate
-            await viewModel.updateProductionTransaction(original: tx, updated: updatedTx)
+            let updatedTx = tx.updatingDebt(to: edits.debtAmount, expectedPayDate: edits.expectedPayDate)
+            do {
+                try await viewModel.updateProductionDebt(original: tx, updated: updatedTx)
+                savedTransactions[tx.id] = updatedTx
+            } catch {
+                failedCount += 1
+                print("❌ Failed to update production transaction debt: \(error)")
+            }
         }
         
-        // Save retail order debts
         for bill in allRetailOrders {
             guard let newDebt = editedRetailOrderDebts[bill.id] else { continue }
             guard bill.effectiveDebt != newDebt else { continue }
@@ -1049,25 +1055,44 @@ struct PartyDetailView: View {
             updatedBill.paidAmount = newDebt <= 0 ? bill.total : bill.paidAmount
             updatedBill.isPaid = newDebt <= 0
             do {
-                try await SupabaseDatabaseService().updateOrder(updatedBill)
+                try await db.updateOrder(updatedBill)
+                savedRetailOrders[bill.id] = updatedBill
             } catch {
+                failedCount += 1
                 print("❌ Failed to update retail order debt: \(error)")
             }
         }
-        
-        // Cập nhật updatedAt của party để đưa lên đầu list
+
+        allPartyTxs = allPartyTxs.map { savedTransactions[$0.id] ?? $0 }
+        transactions = transactions.map { savedTransactions[$0.id] ?? $0 }
+        allRetailOrders = allRetailOrders.map { savedRetailOrders[$0.id] ?? $0 }
+        retailOrders = retailOrders.map { savedRetailOrders[$0.id] ?? $0 }
+        currentParty.totalDebt = totalDebt
+
+        if failedCount > 0 && savedTransactions.isEmpty && savedRetailOrders.isEmpty {
+            return "Còn \(failedCount) giao dịch chưa lưu được. Nhấn Lưu để thử lại."
+        }
+
         var updatedParty = currentParty
         updatedParty.updatedAt = Date()
-        updatedParty.totalDebt = totalDebt
-        try? await SupabaseDatabaseService().upsertTradingParty(updatedParty)
-        
-        await MainActor.run {
-            showDebtEdit = false
+        var summarySaved = true
+        do {
+            try await db.upsertTradingParty(updatedParty)
+            currentParty = updatedParty
+        } catch {
+            summarySaved = false
+            print("❌ Failed to update customer debt summary: \(error)")
         }
-        
-        await loadTransactions()
-        await viewModel.loadEditedProductionTxIds()
         await onDebtSaved?()
+
+        if failedCount > 0 {
+            return "Còn \(failedCount) giao dịch chưa lưu được. Nhấn Lưu để thử lại."
+        }
+        guard summarySaved else {
+            return "Đã lưu các giao dịch. Chưa cập nhật được tổng công nợ. Nhấn Lưu để thử lại."
+        }
+        showDebtEdit = false
+        return nil
     }
 
     // MARK: - Info card
@@ -2769,7 +2794,7 @@ private struct DebtEditView: View {
     let fetchEdits: (UUID) async -> [ProductionEdit]
     @Binding var editedTransactions: [UUID: (debtAmount: Double, expectedPayDate: Date?)]
     @Binding var editedRetailOrderDebts: [UUID: Double]
-    let onSave: () async -> Void
+    let onSave: () async -> String?
     let onCancel: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var showEditHistory = false
@@ -2789,6 +2814,7 @@ private struct DebtEditView: View {
     @State private var showDebtAmountHundredsRangePicker = false
     @State private var showPayOffAll = false
     @State private var isSaving = false
+    @State private var saveError: String?
     
     private var debtAmountMillionsRange: [Int] {
         let millionsMin = debtAmountMillionsRangeBase
@@ -2836,6 +2862,15 @@ private struct DebtEditView: View {
         let txDebt = editedTransactions.values.reduce(0) { $0 + $1.debtAmount }
         let retailDebt = editedRetailOrderDebts.values.reduce(0) { $0 + $1 }
         return txDebt + retailDebt
+    }
+
+    private func save() {
+        guard !isSaving else { return }
+        isSaving = true
+        Task {
+            saveError = await onSave()
+            isSaving = false
+        }
     }
     
     private func formatDateOnly(_ date: Date) -> String {
@@ -3049,16 +3084,19 @@ private struct DebtEditView: View {
                         .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Lưu") {
-                        Task {
-                            isSaving = true
-                            await onSave()
-                            isSaving = false
-                        }
-                    }
+                    Button("Lưu", action: save)
                         .fontWeight(.bold)
                         .disabled(isSaving)
                 }
+            }
+            .interactiveDismissDisabled(isSaving)
+            .alert("Lưu công nợ chưa hoàn tất", isPresented: Binding(
+                get: { saveError != nil },
+                set: { if !$0 { saveError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(saveError ?? "")
             }
             .overlay {
                 if isSaving {
@@ -3206,11 +3244,7 @@ private struct DebtEditView: View {
                                 editedRetailOrderDebts[bill.id] = 0
                             }
                             showPayOffAll = false
-                            Task {
-                                isSaving = true
-                                await onSave()
-                                isSaving = false
-                            }
+                            save()
                         } label: {
                             Text("Xác nhận trả hết")
                                 .font(.headline)

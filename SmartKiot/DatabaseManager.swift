@@ -32,6 +32,7 @@ protocol DatabaseService {
     // Production management
     func saveProductionTransaction(_ tx: ProductionTransaction) async throws
     func updateProductionTransaction(_ tx: ProductionTransaction) async throws
+    func updateProductionDebt(original: ProductionTransaction, updated: ProductionTransaction) async throws
     func softDeleteProductionTransaction(id: UUID, deletedAt: Date, deletedByName: String?, deleteNote: String?) async throws
     func fetchProductionTransactions(mode: String?) async throws -> [ProductionTransaction]
     
@@ -997,6 +998,21 @@ class SupabaseDatabaseService: DatabaseService {
         }
     }
 
+    func updateProductionDebt(original: ProductionTransaction, updated: ProductionTransaction) async throws {
+        guard let storeId = StoreManager.shared.currentStore?.id else { throw NSError(domain: "StoreMissing", code: 1) }
+
+        let payload = ProductionDebtUpdatePayload(original: original, updated: updated)
+        try await client
+            .from("production_transactions")
+            .update(payload)
+            .eq("id", value: original.id)
+            .eq("store_id", value: storeId)
+            .or("is_deleted.is.null,is_deleted.eq.false")
+            .select("id")
+            .single()
+            .execute()
+    }
+
     func softDeleteProductionTransaction(id: UUID, deletedAt: Date, deletedByName: String?, deleteNote: String?) async throws {
         guard let storeId = StoreManager.shared.currentStore?.id else { throw NSError(domain: "StoreMissing", code: 1) }
         struct Payload: Encodable {
@@ -1410,6 +1426,7 @@ class SupabaseDatabaseService: DatabaseService {
     func saveAutoMaterialExportLog(_ log: AutoMaterialExportLog) async throws { print("⚠️ saveAutoMaterialExportLog: Mocked success") }
     
     func saveProductionTransaction(_ tx: ProductionTransaction) async throws { print("⚠️ saveProductionTransaction: Mocked success") }
+    func updateProductionDebt(original: ProductionTransaction, updated: ProductionTransaction) async throws { print("⚠️ updateProductionDebt: Mocked success") }
     func fetchProductionTransactions(mode: String?) async throws -> [ProductionTransaction] { return [] }
     func softDeleteProductionTransaction(id: UUID, deletedAt: Date, deletedByName: String?, deleteNote: String?) async throws { print("⚠️ softDeleteProductionTransaction: Mocked success") }
     
@@ -2220,6 +2237,29 @@ struct MaterialDTO: Codable {
             expiryDate: date,
             expiryAlertDays: expiry_alert_days
         )
+    }
+}
+
+private struct ProductionDebtUpdatePayload: Encodable {
+    let original: ProductionTransaction
+    let updated: ProductionTransaction
+
+    private enum CodingKeys: String, CodingKey {
+        case debt_amount, paid_amount, is_paid, expected_pay_date
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if original.effectiveDebt != updated.effectiveDebt {
+            try container.encode(updated.debtAmount, forKey: .debt_amount)
+            try container.encode(updated.isPaid, forKey: .is_paid)
+            if original.paidAmount != updated.paidAmount {
+                try container.encode(updated.paidAmount, forKey: .paid_amount)
+            }
+        }
+        if original.expectedPayDate != updated.expectedPayDate {
+            try container.encode(updated.expectedPayDate, forKey: .expected_pay_date)
+        }
     }
 }
 

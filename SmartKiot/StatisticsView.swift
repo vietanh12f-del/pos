@@ -18,10 +18,10 @@ struct StatisticsView: View {
     @State private var productSearch: String = ""
     @State private var keyboardHeight: CGFloat = 0
     @FocusState private var searchFocused: Bool
-    @State private var showExportSheet: Bool = false
-    @State private var exportURL: URL?
+    @State private var pendingExportURL: URL?
     @State private var exportItem: StatisticsExportItem?
     @State private var showExportOptions = false
+    @State private var showExportError = false
     @State private var exportOptions = FinancialReportExportOptions()
     @State private var allProductionTx: [ProductionTransaction] = []
     @State private var showRetailDetail = false
@@ -170,7 +170,7 @@ struct StatisticsView: View {
                         Button {
                             showExportOptions = true
                         } label: {
-                            Text("Xuất báo cáo (Ảnh)")
+                            Text("Xuất báo cáo")
                                 .font(.body)
                                 .fontWeight(.semibold)
                         }
@@ -709,23 +709,18 @@ struct StatisticsView: View {
             .sheet(item: $exportItem) { item in
                 ShareSheet(items: [item.url])
             }
-            .sheet(isPresented: $showExportOptions) {
+            .sheet(isPresented: $showExportOptions, onDismiss: shareExportedReport) {
                 ExportReportOptionsSheet(
                     options: $exportOptions,
                     productionEnabled: storeManager.currentStoreProductionEnabled(),
-                    onExport: {
-                        let range = currentRange()
-                        let url = viewModel.exportFinancialReport(range: range, allProductionTx: allProductionTx, options: exportOptions)
-                        showExportOptions = false
-                        if let url = url {
-                            exportURL = url
-                            exportItem = StatisticsExportItem(url: url)
-                        }
-                    },
+                    onExport: exportReport,
                     onCancel: {
                         showExportOptions = false
                     }
                 )
+                .alert("Không thể xuất báo cáo", isPresented: $showExportError) {
+                    Button("OK", role: .cancel) {}
+                }
             }
             .sheet(isPresented: $showCustomPicker) {
                 NavigationStack {
@@ -771,6 +766,27 @@ struct StatisticsView: View {
     
     private func currentRange() -> ReportDateRange {
         activeRange
+    }
+
+    private func exportReport(_ format: FinancialReportExportFormat) {
+        guard storeManager.currentMember?.role == .owner,
+              let url = viewModel.exportFinancialReport(
+                range: currentRange(),
+                allProductionTx: allProductionTx,
+                options: exportOptions,
+                format: format
+              ) else {
+            showExportError = true
+            return
+        }
+        pendingExportURL = url
+        showExportOptions = false
+    }
+
+    private func shareExportedReport() {
+        guard let url = pendingExportURL else { return }
+        pendingExportURL = nil
+        exportItem = StatisticsExportItem(url: url)
     }
     
     private func regenerate() {
@@ -830,7 +846,7 @@ struct StatisticsView: View {
 private struct ExportReportOptionsSheet: View {
     @Binding var options: FinancialReportExportOptions
     let productionEnabled: Bool
-    let onExport: () -> Void
+    let onExport: (FinancialReportExportFormat) -> Void
     let onCancel: () -> Void
 
     var body: some View {
@@ -851,16 +867,25 @@ private struct ExportReportOptionsSheet: View {
                     Toggle("Chi tiết các đơn hàng", isOn: $options.includeOrderDetails)
                     Toggle("Chi tiết tồn kho", isOn: $options.includeDetailedInventory)
                 }
+
+                Section {
+                    Button {
+                        onExport(.image)
+                    } label: {
+                        Label("Xuất ảnh", systemImage: "photo")
+                    }
+                    Button {
+                        onExport(.excel)
+                    } label: {
+                        Label("Xuất Excel", systemImage: "tablecells")
+                    }
+                }
             }
             .navigationTitle("Xuất báo cáo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Huỷ", action: onCancel)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Xuất", action: onExport)
-                        .fontWeight(.bold)
                 }
             }
         }

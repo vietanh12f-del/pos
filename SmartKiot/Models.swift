@@ -289,6 +289,19 @@ struct ProductionTransaction: Identifiable, Codable, Equatable {
         return 0
     }
 
+    func updatingDebt(to amount: Double, expectedPayDate: Date?) -> ProductionTransaction {
+        var updated = self
+        updated.expectedPayDate = expectedPayDate
+        guard amount != effectiveDebt else { return updated }
+
+        updated.debtAmount = amount
+        updated.isPaid = amount == 0
+        if updated.isPaid {
+            updated.paidAmount = grandTotal ?? max(totalCost, (paidAmount ?? 0) + effectiveDebt)
+        }
+        return updated
+    }
+
     static func == (lhs: ProductionTransaction, rhs: ProductionTransaction) -> Bool {
         return lhs.id == rhs.id
     }
