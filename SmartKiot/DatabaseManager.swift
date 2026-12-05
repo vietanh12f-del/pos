@@ -63,8 +63,8 @@ protocol DatabaseService {
     
     // Auto material export templates/logs
     func fetchAutoMaterialExportTemplates(storeId: UUID) async throws -> [AutoMaterialExportTemplate]
-    func upsertAutoMaterialExportTemplate(_ template: AutoMaterialExportTemplate) async throws
-    func deleteAutoMaterialExportTemplate(id: UUID) async throws
+    func saveAutoMaterialExportTemplate(_ template: AutoMaterialExportTemplate, isNew: Bool, storeId: UUID) async throws
+    func deleteAutoMaterialExportTemplate(id: UUID, storeId: UUID) async throws
     func fetchAutoMaterialExportLogs(storeId: UUID, limit: Int) async throws -> [AutoMaterialExportLog]
     func fetchAutoMaterialExportLogsForTransaction(storeId: UUID, transactionId: UUID) async throws -> [AutoMaterialExportLog]
     func saveAutoMaterialExportLog(_ log: AutoMaterialExportLog) async throws
@@ -751,20 +751,29 @@ class SupabaseDatabaseService: DatabaseService {
         return rows.map { $0.toDomain() }
     }
     
-    func upsertAutoMaterialExportTemplate(_ template: AutoMaterialExportTemplate) async throws {
-        guard let storeId = StoreManager.shared.currentStore?.id else { throw NSError(domain: "StoreMissing", code: 1) }
+    func saveAutoMaterialExportTemplate(_ template: AutoMaterialExportTemplate, isNew: Bool, storeId: UUID) async throws {
         let dto = AutoMaterialExportTemplateDTO(from: template, storeId: storeId)
-        try await client
-            .from("auto_material_export_templates")
-            .upsert(dto)
-            .execute()
+        let table = client.from("auto_material_export_templates")
+        if isNew {
+            try await table.insert(dto).select("id").single().execute()
+        } else {
+            try await table.update(dto)
+                .eq("id", value: template.id)
+                .eq("store_id", value: storeId)
+                .select("id")
+                .single()
+                .execute()
+        }
     }
-    
-    func deleteAutoMaterialExportTemplate(id: UUID) async throws {
+
+    func deleteAutoMaterialExportTemplate(id: UUID, storeId: UUID) async throws {
         try await client
             .from("auto_material_export_templates")
             .delete()
             .eq("id", value: id)
+            .eq("store_id", value: storeId)
+            .select("id")
+            .single()
             .execute()
     }
     
@@ -1419,8 +1428,8 @@ class SupabaseDatabaseService: DatabaseService {
     func fetchEditedProductionTransactionIds(storeId: UUID) async throws -> [UUID] { return [] }
     
     func fetchAutoMaterialExportTemplates(storeId: UUID) async throws -> [AutoMaterialExportTemplate] { return [] }
-    func upsertAutoMaterialExportTemplate(_ template: AutoMaterialExportTemplate) async throws { print("⚠️ upsertAutoMaterialExportTemplate: Mocked success") }
-    func deleteAutoMaterialExportTemplate(id: UUID) async throws { print("⚠️ deleteAutoMaterialExportTemplate: Mocked success") }
+    func saveAutoMaterialExportTemplate(_ template: AutoMaterialExportTemplate, isNew: Bool, storeId: UUID) async throws { throw NSError(domain: "DatabaseUnavailable", code: 1) }
+    func deleteAutoMaterialExportTemplate(id: UUID, storeId: UUID) async throws { throw NSError(domain: "DatabaseUnavailable", code: 1) }
     func fetchAutoMaterialExportLogs(storeId: UUID, limit: Int) async throws -> [AutoMaterialExportLog] { return [] }
     func fetchAutoMaterialExportLogsForTransaction(storeId: UUID, transactionId: UUID) async throws -> [AutoMaterialExportLog] { return [] }
     func saveAutoMaterialExportLog(_ log: AutoMaterialExportLog) async throws { print("⚠️ saveAutoMaterialExportLog: Mocked success") }

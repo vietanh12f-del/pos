@@ -447,11 +447,25 @@ struct AutoMaterialExportTemplateData: Codable, Equatable {
         afterBoilGrams = try c.decode(Int.self, forKey: .afterBoilGrams)
         panCount = try c.decode(Int.self, forKey: .panCount)
         standardPanWeightGrams = try c.decode(Int.self, forKey: .standardPanWeightGrams)
-        surplusThresholdKg = (try? c.decodeIfPresent(Int.self, forKey: .surplusThresholdKg)) ?? 0
+        surplusThresholdKg = try c.decodeIfPresent(Int.self, forKey: .surplusThresholdKg) ?? 0
         autoSelectedMaterialIds = try c.decode([UUID].self, forKey: .autoSelectedMaterialIds)
         autoStandardPerPanGramsByMaterialId = try c.decode([String: Int].self, forKey: .autoStandardPerPanGramsByMaterialId)
-        subSheets = (try? c.decodeIfPresent([String].self, forKey: .subSheets)) ?? []
-        subSheetData = (try? c.decodeIfPresent([SubSheetTemplateData].self, forKey: .subSheetData)) ?? []
+        subSheets = try c.decodeIfPresent([String].self, forKey: .subSheets) ?? []
+        subSheetData = try c.decodeIfPresent([SubSheetTemplateData].self, forKey: .subSheetData) ?? []
+    }
+
+    var subSheetSettings: [SubSheetTemplateData?] {
+        // Older deletions removed only the name, so match settings by name and occurrence.
+        var settingsByName = Dictionary(grouping: subSheetData.reversed(), by: \.name)
+        return subSheets.map { settingsByName[$0]?.popLast() }
+    }
+
+    mutating func removeSubSheet(at index: Int) {
+        guard subSheets.indices.contains(index) else { return }
+        var settings = subSheetSettings
+        settings.remove(at: index)
+        subSheets.remove(at: index)
+        subSheetData = settings.compactMap { $0 }
     }
 }
 

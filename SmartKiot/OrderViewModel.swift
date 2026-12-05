@@ -702,16 +702,7 @@ class OrderViewModel: ObservableObject {
             }
         }
         
-        if let sid = StoreManager.shared.currentStore?.id {
-            do {
-                let templates = try await self.database.fetchAutoMaterialExportTemplates(storeId: sid)
-                await MainActor.run {
-                    self.autoMaterialExportTemplates = templates
-                }
-            } catch {
-                print("⚠️ Error fetching auto material export templates: \(error)")
-            }
-        }
+        await loadAutoMaterialExportTemplates()
         
         // 3. Restock History
         switch rRestock {
@@ -2337,15 +2328,17 @@ class OrderViewModel: ObservableObject {
         try await database.fetchRestockEdits(restockBillId: restockBillId)
     }
 
-    func loadAutoMaterialExportTemplates() async {
-        guard let sid = StoreManager.shared.currentStore?.id else { return }
+    @discardableResult
+    func loadAutoMaterialExportTemplates() async -> Bool {
+        guard let sid = StoreManager.shared.currentStore?.id else { return false }
         do {
             let templates = try await database.fetchAutoMaterialExportTemplates(storeId: sid)
-            await MainActor.run {
-                self.autoMaterialExportTemplates = templates
-            }
+            guard StoreManager.shared.currentStore?.id == sid else { return false }
+            autoMaterialExportTemplates = templates
+            return true
         } catch {
             print("⚠️ loadAutoMaterialExportTemplates error: \(error)")
+            return false
         }
     }
     
@@ -2361,23 +2354,32 @@ class OrderViewModel: ObservableObject {
         }
     }
     
-    func upsertAutoMaterialExportTemplate(_ template: AutoMaterialExportTemplate) async -> Bool {
+    func saveAutoMaterialExportTemplate(_ template: AutoMaterialExportTemplate, isNew: Bool, storeId: UUID) async -> Bool {
+        guard StoreManager.shared.currentStore?.id == storeId else { return false }
         do {
-            try await database.upsertAutoMaterialExportTemplate(template)
-            await loadAutoMaterialExportTemplates()
+            try await database.saveAutoMaterialExportTemplate(template, isNew: isNew, storeId: storeId)
+            if StoreManager.shared.currentStore?.id == storeId {
+                autoMaterialExportTemplates.removeAll { $0.id == template.id }
+                autoMaterialExportTemplates.insert(template, at: 0)
+            }
             return true
         } catch {
-            print("❌ upsertAutoMaterialExportTemplate error: \(error)")
+            print("❌ saveAutoMaterialExportTemplate error: \(error)")
             return false
         }
     }
     
-    func deleteAutoMaterialExportTemplate(id: UUID) async {
+    func deleteAutoMaterialExportTemplate(id: UUID, storeId: UUID) async -> Bool {
+        guard StoreManager.shared.currentStore?.id == storeId else { return false }
         do {
-            try await database.deleteAutoMaterialExportTemplate(id: id)
-            await loadAutoMaterialExportTemplates()
+            try await database.deleteAutoMaterialExportTemplate(id: id, storeId: storeId)
+            if StoreManager.shared.currentStore?.id == storeId {
+                autoMaterialExportTemplates.removeAll { $0.id == id }
+            }
+            return true
         } catch {
             print("❌ deleteAutoMaterialExportTemplate error: \(error)")
+            return false
         }
     }
     
@@ -2698,9 +2700,12 @@ class OrderViewModel: ObservableObject {
     }
     
     // Materials DB helpers
-    func loadMaterials() async {
+    @discardableResult
+    func loadMaterials() async -> Bool {
+        guard let storeId = StoreManager.shared.currentStore?.id else { return false }
         do {
             let rows = try await database.fetchMaterials()
+            guard StoreManager.shared.currentStore?.id == storeId else { return false }
             let cats = Set(rows.map { $0.category })
             await MainActor.run { 
                 self.materials = rows
@@ -2709,8 +2714,10 @@ class OrderViewModel: ObservableObject {
                 // Post notification to refresh app notifications (for low stock alerts)
                 NotificationCenter.default.post(name: .appNotificationShouldRefresh, object: nil)
             }
+            return true
         } catch {
             print("⚠️ loadMaterials error: \(error)")
+            return false
         }
     }
     func databaseSaveMaterial(_ material: MaterialItem) async throws {

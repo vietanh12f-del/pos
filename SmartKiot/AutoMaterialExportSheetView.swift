@@ -60,6 +60,9 @@ struct AutoMaterialExportSheetView: View {
     @Environment(\.dismiss) private var dismiss
     
     @State private var selectedTemplateId: UUID?
+    @State private var templateStoreId: UUID?
+    @State private var templateLoadFailed = false
+    @State private var isLoadingTemplates = false
     @State private var draftName: String = ""
     
     @State private var headerName: String = ""
@@ -89,7 +92,6 @@ struct AutoMaterialExportSheetView: View {
     @State private var isSavingTemplate = false
     @State private var showConfirmAlert = false
     @State private var isSavingExport = false
-    @State private var lastValidationError: String?
     @State private var showTemplateManager = false
     @State private var newTemplateName: String = ""
     @State private var showRenameSheetPrompt = false
@@ -200,6 +202,33 @@ struct AutoMaterialExportSheetView: View {
             let count = boilGrams / stdGrams
             panCountText = String(max(1, count))
         }
+    }
+
+    private func setAfterBoilGrams(_ grams: Int) {
+        guard grams != afterBoilGrams else { return }
+        afterBoilKgText = formatDraftWeight(grams)
+        autoCalcPanCount()
+        guard !subSheetStates.isEmpty else { return }
+        let count = subSheetStates.count
+        for i in subSheetStates.indices {
+            let extra = i == 0 ? grams % count : 0
+            subSheetStates[i].afterBoilKgText = formatDraftWeight(grams / count + extra)
+            subSheetStates[i].autoCalcPanCount()
+        }
+    }
+
+    private func formatDraftWeight(_ grams: Int) -> String {
+        let grams = max(0, grams)
+        let whole = grams / 1_000
+        let fraction = grams % 1_000
+        return fraction == 0 ? String(whole) : "\(whole),\(String(format: "%03d", fraction))"
+    }
+
+    private func formatSavedMaterialAmount(_ amount: Int, id: UUID) -> String {
+        if materialsById[id]?.unit?.lowercased() == "cái", amount.isMultiple(of: 1_000) {
+            return String(amount / 1_000)
+        }
+        return formatDraftWeight(amount)
     }
     
     private var freshRows: [AutoMaterialExportLogRow] {
@@ -367,6 +396,10 @@ struct AutoMaterialExportSheetView: View {
     private var validationIssues: [String] {
         var issues: [String] = []
 
+        if freshSelected.union(autoSelected).contains(where: { materialsById[$0] == nil }) {
+            issues.append("Một số nguyên liệu đã lưu không có trong kho hiện tại.")
+        }
+
         if freshSelected.isEmpty && autoSelected.isEmpty {
             issues.append("Cần chọn ít nhất 1 nguyên liệu.")
         }
@@ -438,10 +471,78 @@ struct AutoMaterialExportSheetView: View {
     }
     
     var body: some View {
-        NavigationStack {
+        let screen = NavigationStack {
+            Group {
+                if templateStoreId == nil {
+                    if templateLoadFailed {
+                        VStack(spacing: 12) {
+                            Text("Không tải được sheet đã lưu.")
+                            Button("Thử lại") { Task { await loadTemplates() } }
+                        }
+                    } else {
+                        ProgressView("Đang tải sheet…")
+                    }
+                } else {
+                    templateForm
+                        .disabled(isSavingTemplate || isSavingExport)
+                }
+            }
+            .navigationTitle("Xuất tự động")
+            .navigationBarTitleDisplayMode(.inline)
+            .overlay {
+                if isSavingExport {
+                    ZStack {
+                        Color.black.opacity(0.35).ignoresSafeArea()
+                        VStack(spacing: 14) {
+                            ProgressView().tint(.white)
+                            Text("Đang lưu phiếu…").fontWeight(.semibold)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(28)
+                        .background(RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.7)))
+                    }
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") {
+                        if templateStoreId != nil && hasTemplateChanges {
+                            showUnsavedCloseAlert = true
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .disabled(isSavingTemplate || isSavingExport)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await saveTemplate() }
+                    } label: {
+                        saveButtonLabel
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(saveButtonTint)
+                    .scaleEffect(saveButtonScaleEffect)
+                    .opacity(saveButtonOpacity)
+                    .shadow(color: saveButtonShadowColor, radius: saveButtonShadowRadius, x: 0, y: saveButtonShadowY)
+                    .disabled(templateStoreId == nil || isSavingTemplate || isSavingExport || !hasTemplateChanges)
+                }
+            }
+            .task { await loadTemplates() }
+        }
+        return withPresentations(screen)
+            .interactiveDismissDisabled(isSavingTemplate || isSavingExport || (templateStoreId != nil && hasTemplateChanges))
+    }
+
+    private var templateForm: some View {
             ScrollView {
                 VStack(spacing: 12) {
                     headerSection
+                    if freshSelected.union(autoSelected).contains(where: { materialsById[$0] == nil }) {
+                        Label("Một số nguyên liệu đã lưu không có trong kho hiện tại.", systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
                     freshSection
                     afterBoilSection
                     if subSheetStates.isEmpty {
@@ -465,77 +566,10 @@ struct AutoMaterialExportSheetView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 12)
             }
-            .navigationTitle("Xuất tự động")
-            .navigationBarTitleDisplayMode(.inline)
-            .overlay {
-                if isSavingExport {
-                    ZStack {
-                        Color.black.opacity(0.35).ignoresSafeArea()
-                        VStack(spacing: 14) {
-                            ProgressView()
-                                .scaleEffect(1.4)
-                                .tint(.white)
-                            Text("Đang lưu phiếu...")
-                                .font(.subheadline)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(.white)
-                        }
-                        .padding(28)
-                        .background(RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.7)))
-                    }
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") {
-                        if hasTemplateChanges {
-                            showUnsavedCloseAlert = true
-                        } else {
-                            dismiss()
-                        }
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await saveTemplate() }
-                    } label: {
-                        saveButtonLabel
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(saveButtonTint)
-                    .scaleEffect(saveButtonScaleEffect)
-                    .opacity(saveButtonOpacity)
-                    .shadow(color: saveButtonShadowColor, radius: saveButtonShadowRadius, x: 0, y: saveButtonShadowY)
-                    .disabled(isSavingTemplate || !hasTemplateChanges)
-                }
-            }
-            .task {
-                await viewModel.loadMaterials()
-                await viewModel.loadAutoMaterialExportTemplates()
-                if let first = viewModel.autoMaterialExportTemplates.first {
-                    applyTemplate(first)
-                } else {
-                    headerName = defaultHeaderName
-                    draftName = defaultHeaderName
-                    syncSavedSnapshot()
-                }
-            }
-        }
-        .onChange(of: afterBoilKgText) { _ in
-            autoCalcPanCount()
-            // Khi main afterBoil thay đổi, phân bổ lại đều cho tất cả sub-sheets
-            guard !subSheetStates.isEmpty else { return }
-            let total = afterBoilGrams
-            let count = subSheetStates.count
-            let perSheet = total / count
-            let leftover = total - perSheet * count
-            for i in subSheetStates.indices {
-                let extra = i == 0 ? leftover : 0
-                subSheetStates[i].afterBoilKgText = FormatUtils.formatKgDecimal(fromGrams: perSheet + extra)
-                subSheetStates[i].autoCalcPanCount()
-            }
-        }
-        .onChange(of: standardPanWeightKgText) { _ in autoCalcPanCount() }
+    }
+
+    private func withPresentations(_ content: some View) -> some View {
+        content
         .onChange(of: hasTemplateChanges) { newValue in
             if newValue {
                 savePulse = false
@@ -552,7 +586,9 @@ struct AutoMaterialExportSheetView: View {
                 selectedTemplateId: selectedTemplateId,
                 newName: $newTemplateName,
                 onSelect: { t in
-                    if hasTemplateChanges && t.id != selectedTemplateId {
+                    if t.id == selectedTemplateId {
+                        showTemplateManager = false
+                    } else if hasTemplateChanges {
                         pendingTemplateToSwitch = t
                         showUnsavedSwitchAlert = true
                     } else {
@@ -562,32 +598,35 @@ struct AutoMaterialExportSheetView: View {
                 },
                 onCreateAndSave: { name, subs in
                     Task {
-                        if hasTemplateChanges {
-                            await saveTemplate()
-                        }
-                        await MainActor.run {
-                            createNewTemplate(named: name, subSheets: subs)
-                        }
+                        if hasTemplateChanges, !(await saveTemplate()) { return }
+                        createNewTemplate(named: name, subSheets: subs)
                         await saveTemplate()
-                        await MainActor.run {
-                            showTemplateManager = false
-                        }
                     }
                 },
                 onDelete: { id in
-                    Task { await viewModel.deleteAutoMaterialExportTemplate(id: id) }
-                },
-                onDeleteSubSheet: { templateId, subIndex in
-                    Task {
-                        // Tìm template, xoá sub-sheet tại index, upsert lại
-                        if var t = viewModel.autoMaterialExportTemplates.first(where: { $0.id == templateId }) {
-                            guard subIndex < t.data.subSheets.count else { return }
-                            t.data.subSheets.remove(at: subIndex)
-                            t.updatedAt = Date()
-                            _ = await viewModel.upsertAutoMaterialExportTemplate(t)
-                            await viewModel.loadAutoMaterialExportTemplates()
+                    guard let storeId = templateStoreId,
+                          await viewModel.deleteAutoMaterialExportTemplate(id: id, storeId: storeId) else { return false }
+                    if selectedTemplateId == id {
+                        if let next = viewModel.autoMaterialExportTemplates.first {
+                            applyTemplate(next)
+                        } else {
+                            createNewTemplate()
+                            syncSavedSnapshot()
+                            rememberSelectedTemplate()
                         }
                     }
+                    return true
+                },
+                onDeleteSubSheet: { templateId, subIndex in
+                    guard let storeId = templateStoreId,
+                          var template = viewModel.autoMaterialExportTemplates.first(where: { $0.id == templateId }),
+                          template.data.subSheets.indices.contains(subIndex),
+                          templateId != selectedTemplateId || !hasTemplateChanges else { return false }
+                    template.data.removeSubSheet(at: subIndex)
+                    template.updatedAt = Date()
+                    guard await viewModel.saveAutoMaterialExportTemplate(template, isNew: false, storeId: storeId) else { return false }
+                    if selectedTemplateId == templateId { applyTemplate(template) }
+                    return true
                 }
             )
             .presentationDetents([.medium, .large])
@@ -627,11 +666,7 @@ struct AutoMaterialExportSheetView: View {
                 Task { await confirmExport() }
             }
         } message: {
-            if let err = lastValidationError {
-                Text(err)
-            } else {
-                Text("Hệ thống sẽ trừ kho và ghi lịch sử xuất.")
-            }
+            Text("Hệ thống sẽ trừ kho và ghi lịch sử xuất.")
         }
         .sheet(isPresented: $showWeightWheel) {
             WeightWheelSheet(
@@ -737,8 +772,7 @@ struct AutoMaterialExportSheetView: View {
             Button("Hủy", role: .cancel) { }
             Button("Lưu") {
                 Task {
-                    await saveTemplate()
-                    dismiss()
+                    if await saveTemplate() { dismiss() }
                 }
             }
         } message: {
@@ -752,7 +786,7 @@ struct AutoMaterialExportSheetView: View {
             Button("Hủy", role: .cancel) { }
             Button("Lưu") {
                 Task {
-                    await saveTemplate()
+                    guard await saveTemplate() else { return }
                     if let t = pendingTemplateToSwitch { applyTemplate(t) }
                     showTemplateManager = false
                 }
@@ -798,7 +832,7 @@ struct AutoMaterialExportSheetView: View {
                             return
                         }
                         let newAfterBoilGrams = Int((Double(totalFreshGrams) * boilPercentageWheelSelection / 100).rounded())
-                        afterBoilKgText = FormatUtils.formatKgDecimal(fromGrams: newAfterBoilGrams)
+                        setAfterBoilGrams(newAfterBoilGrams)
                         showBoilPercentageSheet = false
                     }
                     .font(.headline)
@@ -953,7 +987,7 @@ struct AutoMaterialExportSheetView: View {
                                                 freshUseAllStockIds.remove(m.id)
                                             } else {
                                                 freshUseAllStockIds.insert(m.id)
-                                                freshExportKgTextById[m.id] = FormatUtils.formatKgDecimal(fromGrams: m.stockQuantity)
+                                                freshExportKgTextById[m.id] = formatDraftWeight(m.stockQuantity)
                                             }
                                         },
                                         onTap: {
@@ -1959,6 +1993,40 @@ struct AutoMaterialExportSheetView: View {
         return defaultHeaderName
     }
     
+    private func loadTemplates() async {
+        guard templateStoreId == nil, !isLoadingTemplates else { return }
+        isLoadingTemplates = true
+        templateLoadFailed = false
+        defer { isLoadingTemplates = false }
+        guard let storeId = StoreManager.shared.currentStore?.id else {
+            templateLoadFailed = true
+            return
+        }
+        guard await viewModel.loadMaterials(),
+              await viewModel.loadAutoMaterialExportTemplates(),
+              StoreManager.shared.currentStore?.id == storeId else {
+            templateLoadFailed = true
+            return
+        }
+        templateStoreId = storeId
+        let rememberedId = UserDefaults.standard.string(forKey: templateSelectionKey(storeId))
+        let templates = viewModel.autoMaterialExportTemplates
+        if let template = templates.first(where: { $0.id.uuidString == rememberedId }) ?? templates.first {
+            applyTemplate(template)
+        } else {
+            syncSavedSnapshot()
+        }
+    }
+
+    private func templateSelectionKey(_ storeId: UUID) -> String {
+        "autoMaterialExport.selectedTemplate.\(storeId.uuidString)"
+    }
+
+    private func rememberSelectedTemplate() {
+        guard let storeId = templateStoreId else { return }
+        UserDefaults.standard.set(selectedTemplateId?.uuidString, forKey: templateSelectionKey(storeId))
+    }
+
     private func createNewTemplate(named name: String? = nil, subSheets newSubSheets: [String] = []) {
         selectedTemplateId = nil
         draftName = (name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? name! : defaultHeaderName
@@ -1969,6 +2037,7 @@ struct AutoMaterialExportSheetView: View {
         panWeightTitle = "Khối lượng / chảo"
         autoMaterialsTitle = "Nguyên liệu xuất tự động"
         freshSelected = []
+        freshUseAllStockIds = []
         freshExportKgTextById = [:]
         afterBoilKgText = "0"
         panCountText = "1"
@@ -1983,11 +2052,12 @@ struct AutoMaterialExportSheetView: View {
             s.afterBoilKgText = "0"
             return s
         }
-        syncSavedSnapshot()
+        lastSavedTemplateData = nil
     }
     
     private func applyTemplate(_ t: AutoMaterialExportTemplate) {
         selectedTemplateId = t.id
+        rememberSelectedTemplate()
         draftName = t.name
         headerName = t.data.headerName.isEmpty ? t.name : t.data.headerName
         freshTitle = t.data.freshTitle
@@ -1997,47 +2067,48 @@ struct AutoMaterialExportSheetView: View {
         autoMaterialsTitle = t.data.autoMaterialsTitle
         
         freshSelected = Set(t.data.freshSelectedMaterialIds)
+        freshUseAllStockIds = []
         var freshMap: [UUID: String] = [:]
         for id in t.data.freshSelectedMaterialIds {
             let g = t.data.freshExportGramsByMaterialId[id.uuidString] ?? 0
-            freshMap[id] = FormatUtils.formatKgDecimal(fromGrams: g)
+            freshMap[id] = formatSavedMaterialAmount(g, id: id)
         }
         freshExportKgTextById = freshMap
         
-        afterBoilKgText = FormatUtils.formatKgDecimal(fromGrams: t.data.afterBoilGrams)
+        afterBoilKgText = formatDraftWeight(t.data.afterBoilGrams)
         panCountText = String(t.data.panCount)
-        standardPanWeightKgText = FormatUtils.formatKgDecimal(fromGrams: t.data.standardPanWeightGrams)
+        standardPanWeightKgText = formatDraftWeight(t.data.standardPanWeightGrams)
         surplusThresholdKg = t.data.surplusThresholdKg
         
         autoSelected = Set(t.data.autoSelectedMaterialIds)
         var autoMap: [UUID: String] = [:]
         for id in t.data.autoSelectedMaterialIds {
             let g = t.data.autoStandardPerPanGramsByMaterialId[id.uuidString] ?? 0
-            autoMap[id] = FormatUtils.formatKgDecimal(fromGrams: g)
+            autoMap[id] = formatSavedMaterialAmount(g, id: id)
         }
         autoStandardPerPanKgTextById = autoMap
         subSheets = t.data.subSheets
         // Load sub-sheet states từ subSheetData nếu có, fallback về tên từ subSheets
-        let savedData = t.data.subSheetData
+        let savedData = t.data.subSheetSettings
         subSheetStates = t.data.subSheets.enumerated().map { (i, name) in
             var s = SubSheetState(name: name)
-            if i < savedData.count {
-                let d = savedData[i]
-                s.afterBoilKgText = FormatUtils.formatKgDecimal(fromGrams: d.afterBoilGrams)
+            if let d = savedData[i] {
+                s.afterBoilKgText = formatDraftWeight(d.afterBoilGrams)
                 s.panCountText = String(d.panCount)
-                s.standardPanWeightKgText = FormatUtils.formatKgDecimal(fromGrams: d.standardPanWeightGrams)
+                s.standardPanWeightKgText = formatDraftWeight(d.standardPanWeightGrams)
                 s.surplusThresholdKg = d.surplusThresholdKg
                 var autoMap: [UUID: String] = [:]
                 for id in t.data.autoSelectedMaterialIds {
-                    let g = d.autoStandardPerPanGramsByMaterialId[id.uuidString] ?? 0
-                    autoMap[id] = FormatUtils.formatKgDecimal(fromGrams: g)
+                    if let amount = d.autoStandardPerPanGramsByMaterialId[id.uuidString] {
+                        autoMap[id] = formatSavedMaterialAmount(amount, id: id)
+                    }
                 }
                 s.autoStandardPerPanKgTextById = autoMap
             } else {
                 // Default: afterBoil = half của main afterBoil
                 let half = t.data.afterBoilGrams / max(1, t.data.subSheets.count)
-                s.afterBoilKgText = FormatUtils.formatKgDecimal(fromGrams: half)
-                s.standardPanWeightKgText = FormatUtils.formatKgDecimal(fromGrams: t.data.standardPanWeightGrams)
+                s.afterBoilKgText = formatDraftWeight(half)
+                s.standardPanWeightKgText = formatDraftWeight(t.data.standardPanWeightGrams)
                 s.autoCalcPanCount()
             }
             return s
@@ -2058,7 +2129,7 @@ struct AutoMaterialExportSheetView: View {
             panCountTitle: panCountTitle,
             panWeightTitle: panWeightTitle,
             autoMaterialsTitle: autoMaterialsTitle,
-            freshSelectedMaterialIds: Array(freshSelected),
+            freshSelectedMaterialIds: freshSelected.sorted { $0.uuidString < $1.uuidString },
             freshExportGramsByMaterialId: freshSelected.reduce(into: [:]) { dict, id in
                 dict[id.uuidString] = max(0, FormatUtils.parseKgDecimalToGrams(freshExportKgTextById[id] ?? "") ?? 0)
             },
@@ -2066,7 +2137,7 @@ struct AutoMaterialExportSheetView: View {
             panCount: panCount,
             standardPanWeightGrams: standardPanWeightGrams,
             surplusThresholdKg: surplusThresholdKg,
-            autoSelectedMaterialIds: Array(autoSelected),
+            autoSelectedMaterialIds: autoSelected.sorted { $0.uuidString < $1.uuidString },
             autoStandardPerPanGramsByMaterialId: autoSelected.reduce(into: [:]) { dict, id in
                 dict[id.uuidString] = max(0, FormatUtils.parseKgDecimalToGrams(autoStandardPerPanKgTextById[id] ?? "") ?? 0)
             },
@@ -2151,18 +2222,26 @@ struct AutoMaterialExportSheetView: View {
         return AutoMaterialExportTemplate(id: id, name: resolvedName, data: data, createdAt: createdAt, updatedAt: updatedAt)
     }
     
-    private func saveTemplate() async {
+    @discardableResult
+    private func saveTemplate() async -> Bool {
+        guard !isSavingTemplate, let storeId = templateStoreId else { return false }
+        if !hasTemplateChanges, selectedTemplateId != nil { return true }
         isSavingTemplate = true
         defer { isSavingTemplate = false }
         let template = buildTemplate()
-        let ok = await viewModel.upsertAutoMaterialExportTemplate(template)
-        if ok {
-            selectedTemplateId = template.id
-            syncSavedSnapshot()
+        guard await viewModel.saveAutoMaterialExportTemplate(template, isNew: selectedTemplateId == nil, storeId: storeId) else {
+            errorAlertMessage = "Không lưu được định lượng. Các thay đổi vẫn ở trong sheet này để bạn thử lưu lại."
+            showErrorAlert = true
+            return false
         }
+        selectedTemplateId = template.id
+        rememberSelectedTemplate()
+        syncSavedSnapshot()
+        return true
     }
     
     private func confirmExport() async {
+        guard !isSavingExport, !isSavingTemplate else { return }
         let issues = validationIssues
         if !issues.isEmpty {
             errorAlertMessage = "Vui lòng kiểm tra:\n• " + issues.joined(separator: "\n• ")
@@ -2170,9 +2249,10 @@ struct AutoMaterialExportSheetView: View {
             return
         }
         isSavingExport = true
+        defer { isSavingExport = false }
+        guard await saveTemplate(), templateStoreId == StoreManager.shared.currentStore?.id else { return }
         let templateName = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultHeaderName : draftName
-        // Chạy song song: export + save template
-        async let exportTask = viewModel.performAutoMaterialExport(
+        let ok = await viewModel.performAutoMaterialExport(
             mode: "Xuất nguyên liệu",
             templateId: selectedTemplateId,
             templateName: templateName,
@@ -2203,20 +2283,12 @@ struct AutoMaterialExportSheetView: View {
             },
             resolvedSequenceNumber: resolvedAutoSTT
         )
-        async let templateTask: Bool = saveTemplateAsync()
-        let (ok, _) = await (exportTask, templateTask)
-        isSavingExport = false
         if ok {
             dismiss()
         } else {
-            lastValidationError = "Không thể xuất tự động"
+            errorAlertMessage = "Định lượng đã lưu. Không thể xuất nguyên liệu."
+            showErrorAlert = true
         }
-    }
-
-    /// Lưu template và trả về Bool (để dùng với async let)
-    private func saveTemplateAsync() async -> Bool {
-        await saveTemplate()
-        return true
     }
     
     private func openWeightWheel(target: WeightWheelTarget, currentText: String) {
@@ -2263,13 +2335,14 @@ struct AutoMaterialExportSheetView: View {
     }
     
     private func applyWeightWheelResult(_ grams: Int) {
-        let text = FormatUtils.formatKgDecimal(fromGrams: max(0, grams))
+        let text = formatDraftWeight(grams)
         guard let target = weightWheelTarget else { return }
         switch target {
         case .afterBoil:
-            afterBoilKgText = text
+            setAfterBoilGrams(grams)
         case .standardPanWeight:
             standardPanWeightKgText = text
+            autoCalcPanCount()
         case .fresh(let id):
             freshExportKgTextById[id] = text
             if let stock = materialsById[id]?.stockQuantity {
@@ -2287,7 +2360,7 @@ struct AutoMaterialExportSheetView: View {
             guard i < subSheetStates.count else { return }
             // Ràng buộc: tổng afterBoil các sub-sheets = afterBoilGrams (main)
             let newGrams = max(0, min(grams, afterBoilGrams))
-            subSheetStates[i].afterBoilKgText = FormatUtils.formatKgDecimal(fromGrams: newGrams)
+            subSheetStates[i].afterBoilKgText = formatDraftWeight(newGrams)
             subSheetStates[i].autoCalcPanCount()
             // Phân bổ phần còn lại đều cho các sub-sheets khác
             let remaining = max(0, afterBoilGrams - newGrams)
@@ -2297,7 +2370,7 @@ struct AutoMaterialExportSheetView: View {
                 let leftover = remaining - perOther * others.count
                 for (offset, j) in others.enumerated() {
                     let extra = offset == 0 ? leftover : 0
-                    subSheetStates[j].afterBoilKgText = FormatUtils.formatKgDecimal(fromGrams: perOther + extra)
+                    subSheetStates[j].afterBoilKgText = formatDraftWeight(perOther + extra)
                     subSheetStates[j].autoCalcPanCount()
                 }
             }
@@ -2492,13 +2565,17 @@ private struct TemplateManagerSheet: View {
     @Binding var newName: String
     let onSelect: (AutoMaterialExportTemplate) -> Void
     let onCreateAndSave: (String, [String]) -> Void
-    let onDelete: (UUID) -> Void
-    let onDeleteSubSheet: (UUID, Int) -> Void
+    let onDelete: (UUID) async -> Bool
+    let onDeleteSubSheet: (UUID, Int) async -> Bool
     
     @Environment(\.dismiss) private var dismiss
     @State private var searchText: String = ""
     @State private var subSheetEnabled: Bool = false
     @State private var subSheetNames: [String] = ["", ""]
+    @State private var pendingDeletion: (templateId: UUID, subIndex: Int?, name: String)?
+    @State private var showDeleteConfirmation = false
+    @State private var showDeleteError = false
+    @State private var isDeleting = false
     
     var body: some View {
         NavigationStack {
@@ -2523,6 +2600,13 @@ private struct TemplateManagerSheet: View {
                                 }
                             }
                         }
+                        .swipeActions(allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                requestDeletion(template: t)
+                            } label: {
+                                Label("Xóa", systemImage: "trash")
+                            }
+                        }
                         
                         // Sub-sheets của template này
                         if !t.data.subSheets.isEmpty {
@@ -2536,7 +2620,7 @@ private struct TemplateManagerSheet: View {
                                         .foregroundStyle(.secondary)
                                     Spacer()
                                     Button {
-                                        onDeleteSubSheet(t.id, i)
+                                        requestDeletion(template: t, subIndex: i)
                                     } label: {
                                         Image(systemName: "minus.circle.fill")
                                             .foregroundStyle(.red.opacity(0.7))
@@ -2546,13 +2630,6 @@ private struct TemplateManagerSheet: View {
                                 }
                                 .padding(.leading, 16)
                             }
-                        }
-                    }
-                    .onDelete { indices in
-                        let ids = indices.map { filteredTemplates[$0].id }
-                        for id in ids {
-                            localDeletedIds.insert(id)
-                            onDelete(id)
                         }
                     }
                 }
@@ -2615,24 +2692,53 @@ private struct TemplateManagerSheet: View {
                     .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+            .disabled(isDeleting)
             .searchable(text: $searchText)
             .navigationTitle("Sheet xuất tự động")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { dismiss() }
+                    Button("Đóng") { dismiss() }.disabled(isDeleting)
                 }
             }
+            .alert("Xóa sheet đã lưu?", isPresented: $showDeleteConfirmation) {
+                Button("Hủy", role: .cancel) {}
+                Button("Xóa", role: .destructive) {
+                    guard let deletion = pendingDeletion else { return }
+                    isDeleting = true
+                    Task {
+                        let deleted: Bool
+                        if let index = deletion.subIndex {
+                            deleted = await onDeleteSubSheet(deletion.templateId, index)
+                        } else {
+                            deleted = await onDelete(deletion.templateId)
+                        }
+                        isDeleting = false
+                        showDeleteError = !deleted
+                    }
+                }
+            } message: {
+                Text("Định lượng của “\(pendingDeletion?.name ?? "")” sẽ bị xóa.")
+            }
+            .alert("Không xóa được sheet", isPresented: $showDeleteError) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("Hãy lưu các thay đổi đang mở và thử lại.")
+            }
         }
+        .interactiveDismissDisabled(isDeleting)
     }
-    
-    @State private var localDeletedIds: Set<UUID> = []
+
+    private func requestDeletion(template: AutoMaterialExportTemplate, subIndex: Int? = nil) {
+        let name = subIndex.map { template.data.subSheets[$0] } ?? template.name
+        pendingDeletion = (template.id, subIndex, name)
+        showDeleteConfirmation = true
+    }
     
     private var filteredTemplates: [AutoMaterialExportTemplate] {
         let t = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = templates.filter { !localDeletedIds.contains($0.id) }
-        if t.isEmpty { return base }
-        return base.filter { $0.name.lowercased().contains(t.lowercased()) }
+        if t.isEmpty { return templates }
+        return templates.filter { $0.name.lowercased().contains(t.lowercased()) }
     }
 }
 
@@ -2787,6 +2893,12 @@ private struct MaterialMultiSelectSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                let unavailable = localSelected.subtracting(materials.map(\.id))
+                if !unavailable.isEmpty {
+                    Button("Bỏ chọn \(unavailable.count) nguyên liệu không còn trong kho", role: .destructive) {
+                        localSelected.subtract(unavailable)
+                    }
+                }
                 ForEach(filtered, id: \.id) { m in
                     Button {
                         if localSelected.contains(m.id) { localSelected.remove(m.id) }
